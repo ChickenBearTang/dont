@@ -1,18 +1,31 @@
 from __future__ import annotations
 
+import copy
 from datetime import datetime, timezone
 from importlib import import_module
-from typing import Any
+from typing import Any, Callable, Mapping
 
 from ..models import CrawlResult
 from .audit_log import XAIAuditLogEntry, build_model_input_vector_hash
 from .decision_engine import DecisionEngine
 from .explanation_engine import ExplanationEngine
+from .counterfactual_text import polish_counterfactuals
+from .budget_rule import BudgetAssessment, BudgetStatus, assess_budget, explanation_score
+from .input_contract import Origin, RawField, ResolvedFinanceProfile, resolve_finance_profile
+from .model_counterfactual import ModelCounterfactualEngine, Outcome
 from .types import (
     AnalysisError,
     CrawlExplanation,
     ExplainabilityResult,
     ItemExplanation,
+)
+
+_BUDGET_INPUT_PREFIX = "budget_ratio_"
+# 이 필드가 기본값(앞단이 안 보냄)이면 예산을 판단하지 않는다. (필드, 사유 코드)
+_BUDGET_REQUIRED_FIELDS = (
+    ("available_fixed_income", "income_not_provided_by_upstream"),
+    ("available_fixed_expense", "fixed_expense_not_provided_by_upstream"),
+    ("monthly_spending_30d", "spending_not_provided_by_upstream"),
 )
 
 
@@ -34,22 +47,36 @@ class ExplainabilityAnalyzer:
         reasoning_engine: Any | None = None,
         counterfactual_engine: Any | None = None,
         dice_counterfactual_engine: Any | None = None,
-        shap_contribution_engine: Any | None = None,
         summary_polisher: Any | None = None,
-        finance_profile: dict[str, float | int] | None = None,
+        finance_profile: dict[str, float | int] | ResolvedFinanceProfile | None = None,
         price_model_signal: dict[str, float] | None = None,
         finance_model_signal: dict[str, float | str] | None = None,
+        finance_explanation: Mapping[str, float] | None = None,
+        finance_explanation_state: Mapping[str, Any] | None = None,
+        scenario_signals: Callable[
+            [int | None, Mapping[str, float]], tuple[dict[str, Any], dict[str, Any]]
+        ]
+        | None = None,
     ) -> None:
+        """finance_explanation 이 주어지면(빈 dict 포함) '부호 있는 설명' 모드다.
+
+        - 값: 재무 요인별 '구매에 유리한 정도'(finance_engine.explain.explain_finance_signal).
+          양수 = 유리, 음수 = 불리. 문구도 부호에 맞춰 나간다.
+        - 빈 dict 는 '설명을 만들지 못했다'는 뜻이다. 가짜 점수로 채우지 않고 재무
+          요인을 설명에서 뺀다.
+        - 없으면(None) CLI/진단용이다. 판단 규칙용 점수를 변환 없이 크기 순으로 보여 준다.
+          부호가 '구매에 유리/불리'를 뜻하지 않으므로 설명이 아니라 점수 목록일 뿐이다.
+
+        scenario_signals 가 주어지면 '무엇을 바꾸면 되나'를 모델 기반 탐색으로 만든다.
+        (가격, 재무 프로필) -> (가격 모델 신호, 재무 모델 신호) 를 돌려주는 함수로, 모델을
+        다시 돌려 바꾼 조건에서의 판단을 실제로 확인하는 데 쓴다. 없으면 예전
+        규칙/DiCE 방식이다.
+        """
         features_module = import_module("ai.xai.features")
         reasoning_module = import_module("ai.xai.reasoning")
         counterfactuals_module = import_module("ai.xai.counterfactuals")
         polisher_module = import_module("ai.xai.polisher")
-        shap_module: Any | None = None
         dice_module: Any | None = None
-        try:
-            shap_module = import_module("ai.xai.shap_engine")
-        except Exception:
-            shap_module = None
         try:
             dice_module = import_module("ai.xai.dice_engine")
         except Exception:
@@ -68,17 +95,42 @@ class ExplainabilityAnalyzer:
             if dice_module is not None
             else self._rule_counterfactual_engine
         )
-        self._shap_contribution_engine = shap_contribution_engine or (
-            shap_module.ShapContributionEngine() if shap_module is not None else None
-        )
         self._summary_polisher = (
             summary_polisher or polisher_module.LLMSummaryPolisher()
         )
         self._decision_engine = DecisionEngine()
         self._explanation_engine = ExplanationEngine()
-        self._finance_profile = finance_profile or {}
+        self._resolved_profile = self._resolve_profile(finance_profile)
+        # 계약을 통과해 모든 키가 채워진 상태다. 아래의 읽기는 .get(키, 기본값)이
+        # 아니라 직접 인덱싱이며, 기본값 표는 input_contract 에만 존재한다.
+        self._finance_profile = self._resolved_profile.as_dict()
         self._price_model_signal = price_model_signal or {}
         self._finance_model_signal = finance_model_signal or {}
+        self._finance_explanation: dict[str, float] | None = (
+            None
+            if finance_explanation is None
+            else {str(k): float(v) for k, v in finance_explanation.items()}
+        )
+        self._finance_explanation_state = dict(finance_explanation_state or {})
+        self._scenario_signals = scenario_signals
+
+    @staticmethod
+    def _resolve_profile(
+        finance_profile: dict[str, float | int] | ResolvedFinanceProfile | None,
+    ) -> ResolvedFinanceProfile:
+        """생성자 인자를 계약을 통과한 프로필로 확정한다.
+
+        ResolvedFinanceProfile 은 출처 정보를 보존한 채 그대로 쓴다(운영 경로).
+        dict / None 은 기존 호출부(CLI, 진단 스크립트, 단위 테스트) 호환용이라
+        lenient 모드로 처리한다: 없는 필드는 예전과 같은 값으로 채우되 이제는
+        origin=default 로 기록된다. 깨진 값과 모르는 필드는 여전히 거부한다.
+        """
+        if isinstance(finance_profile, ResolvedFinanceProfile):
+            return finance_profile
+        raw = {
+            name: RawField(value) for name, value in (finance_profile or {}).items()
+        }
+        return resolve_finance_profile(raw, strict=False)
 
     def analyze_crawl_result(
         self,
@@ -91,6 +143,7 @@ class ExplainabilityAnalyzer:
         item_explanations: list[ItemExplanation] = []
         errors: list[AnalysisError] = []
         audit_logs: list[XAIAuditLogEntry] = []
+        budgets: dict[str, dict[str, Any]] = {}
         shap_engine_state: dict[str, Any] = {
             "enabled": False,
             "backend": "fallback",
@@ -112,91 +165,89 @@ class ExplainabilityAnalyzer:
                 feature_scores = self._build_feature_scores(
                     features, window_stats=window_stats
                 )
-                shap_scores = dict(feature_scores)
-                if self._shap_contribution_engine is not None and hasattr(
-                    self._shap_contribution_engine, "compute"
-                ):
-                    computed, shap_meta = self._shap_contribution_engine.compute(
-                        feature_scores=shap_scores
+                budget = self._assess_budget(features.get("price_int"))
+                budgets[deal.url] = budget.to_dict()
+                if self._finance_explanation is not None:
+                    shap_scores, reasons, shap_engine_state = self._signed_explanation(
+                        features,
+                        window_stats=window_stats,
+                        top_k=requested_top_k,
                     )
-                    if isinstance(computed, dict):
-                        shap_scores = {
-                            str(name): float(value)
-                            for name, value in computed.items()
-                            if isinstance(name, str)
-                        }
-                    if isinstance(shap_meta, dict):
-                        shap_engine_state = {
-                            "enabled": bool(shap_meta.get("enabled", False)),
-                            "backend": str(shap_meta.get("backend", "fallback")),
-                        }
-                        if "reason" in shap_meta:
-                            shap_engine_state["reason"] = str(shap_meta.get("reason"))
-                        if "feature_count" in shap_meta:
-                            shap_engine_state["feature_count"] = int(
-                                shap_meta.get("feature_count", len(shap_scores))
-                            )
-                reasons = self._reasoning_engine.analyze(
-                    shap_scores, top_k=requested_top_k
+                else:
+                    # budget_ratio_* 는 규칙 엔진 입력일 뿐 요인이 아니다. 요인은 아래에서 따로 넣는다.
+                    shap_scores = {
+                        name: value
+                        for name, value in feature_scores.items()
+                        if not name.startswith(_BUDGET_INPUT_PREFIX)
+                    }
+                    shap_engine_state = {
+                        "enabled": False,
+                        "backend": "feature_score_ranking",
+                        "reason": "finance_explanation_not_provided",
+                    }
+                    reasons = self._reasoning_engine.analyze(
+                        shap_scores, top_k=requested_top_k
+                    )
+                shap_scores, reasons = self._with_budget_reason(
+                    budget, shap_scores, reasons
                 )
                 decision_outcome = self._decision_engine.decide(feature_scores)
                 price_int = features.get("price_int")
                 price_value = price_int if isinstance(price_int, int) else None
-                monthly_spending_30d = self._monthly_spending_30d(window_stats)
-                current_balance = float(
-                    self._finance_profile.get("current_balance", 1_500_000)
-                )
+                monthly_spending_30d = self._monthly_spending_30d()
                 emergency_fund_balance = float(
-                    self._finance_profile.get("emergency_fund_balance", 600_000)
+                    self._finance_profile["emergency_fund_balance"]
                 )
-                savebox_balance = float(
-                    self._finance_profile.get(
-                        "savebox_balance",
-                        emergency_fund_balance,
-                    )
-                )
-                days_until_card_due = int(
-                    self._finance_profile.get("days_until_card_due", 14)
-                )
+                savebox_balance = float(self._finance_profile["savebox_balance"])
+                days_until_card_due = int(self._finance_profile["days_until_card_due"])
                 expected_card_payment_amount = float(
-                    self._finance_profile.get("expected_card_payment_amount", 200_000)
+                    self._finance_profile["expected_card_payment_amount"]
                 )
 
                 counterfactuals: list[dict[str, Any]] = []
-                if hasattr(self._dice_counterfactual_engine, "suggest"):
-                    suggested = self._dice_counterfactual_engine.suggest(
-                        price_int=price_value,
-                        monthly_spending_30d=monthly_spending_30d,
-                        emergency_fund_balance=savebox_balance,
-                        current_balance=savebox_balance,
-                        days_until_card_due=days_until_card_due,
-                        expected_card_payment_amount=expected_card_payment_amount,
+                if self._scenario_signals is not None:
+                    counterfactuals, dice_engine_state = self._model_counterfactuals(
+                        current_decision=decision_outcome.final_decision,
+                        price_value=price_value,
+                        window_stats=window_stats,
                     )
-                    if isinstance(suggested, tuple) and len(suggested) == 2:
-                        counterfactuals, dice_meta = suggested
-                        if isinstance(dice_meta, dict):
-                            dice_engine_state = dice_meta
-                    elif isinstance(suggested, list):
-                        counterfactuals = suggested
+                else:
+                    if hasattr(self._dice_counterfactual_engine, "suggest"):
+                        suggested = self._dice_counterfactual_engine.suggest(
+                            price_int=price_value,
+                            monthly_spending_30d=monthly_spending_30d,
+                            emergency_fund_balance=emergency_fund_balance,
+                            current_balance=float(self._finance_profile["current_balance"]),
+                            days_until_card_due=days_until_card_due,
+                            expected_card_payment_amount=expected_card_payment_amount,
+                        )
+                        if isinstance(suggested, tuple) and len(suggested) == 2:
+                            counterfactuals, dice_meta = suggested
+                            if isinstance(dice_meta, dict):
+                                dice_engine_state = dice_meta
+                        elif isinstance(suggested, list):
+                            counterfactuals = suggested
 
-                counterfactuals = self._stabilize_counterfactual_suggestions(
-                    counterfactuals,
-                    price_value=price_value,
-                    monthly_spending_30d=monthly_spending_30d,
-                    savebox_balance=savebox_balance,
-                    window_stats=window_stats,
-                )
-                counterfactuals = self._normalize_counterfactual_messages(
-                    counterfactuals
-                )
+                    counterfactuals = self._stabilize_counterfactual_suggestions(
+                        counterfactuals,
+                        price_value=price_value,
+                        monthly_spending_30d=monthly_spending_30d,
+                        savebox_balance=savebox_balance,
+                        window_stats=window_stats,
+                    )
+                    counterfactuals = self._normalize_counterfactual_messages(
+                        counterfactuals
+                    )
 
                 top_reason_text = (
                     str(reasons[0].get("reason_text", "기여도 신호 분석 결과"))
                     if len(reasons) > 0
                     else "기여도 신호 분석 결과"
                 )
-                suggestion_text = str(
-                    counterfactuals[0].get("message", "가격/재무 상태 재평가")
+                suggestion_text = (
+                    str(counterfactuals[0].get("message", "가격/재무 상태 재평가"))
+                    if len(counterfactuals) > 0
+                    else "가격/재무 상태 재평가"
                 )
                 polished_summary = self._summary_polisher.polish(
                     decision=decision_outcome.final_decision,
@@ -221,6 +272,11 @@ class ExplainabilityAnalyzer:
                     "days_until_card_due": days_until_card_due,
                     "price_model_gap_score": self._price_model_signal.get(
                         "price_model_gap_score"
+                    ),
+                    "budget_zone_usage": (
+                        round(budget.ratio_after, 4)
+                        if budget.ratio_after is not None
+                        else None
                     ),
                     "finance_model_risk_score": self._finance_model_signal.get(
                         "finance_model_risk_score"
@@ -297,31 +353,210 @@ class ExplainabilityAnalyzer:
         payload["statistics"] = window_stats or {}
         payload["rule_version"] = self._decision_engine.RULE_VERSION
         payload["audit_logs"] = [entry.to_dict() for entry in audit_logs]
+        # 5·3·2 예산 평가. 항목(가격)마다 다르므로 item_id 로 찾는다.
+        payload["budgets"] = budgets
         payload["runtime_engines"] = {
             "shap": shap_engine_state,
             "dice": dice_engine_state,
         }
         payload["finance_profile"] = {
-            "current_balance": float(
-                self._finance_profile.get("current_balance", 1_500_000)
-            ),
+            "current_balance": float(self._finance_profile["current_balance"]),
             "emergency_fund_balance": float(
-                self._finance_profile.get("emergency_fund_balance", 600_000)
+                self._finance_profile["emergency_fund_balance"]
             ),
-            "savebox_balance": float(
-                self._finance_profile.get(
-                    "savebox_balance",
-                    self._finance_profile.get("emergency_fund_balance", 600_000),
-                )
-            ),
+            "savebox_balance": float(self._finance_profile["savebox_balance"]),
             "expected_card_payment_amount": float(
-                self._finance_profile.get("expected_card_payment_amount", 200_000)
+                self._finance_profile["expected_card_payment_amount"]
             ),
-            "days_until_card_due": int(
-                self._finance_profile.get("days_until_card_due", 14)
-            ),
+            "days_until_card_due": int(self._finance_profile["days_until_card_due"]),
         }
+        # 위 값이 실제 입력인지 기본값인지. default_fallback_rate 는 운영에서
+        # 필수 필드 기준 0 이어야 하는 지표다.
+        payload["input_contract"] = self._resolved_profile.to_report()
         return payload
+
+    def _assess_budget(self, price: object) -> BudgetAssessment:
+        """5·3·2 예산 적합도. 소득/고정지출/월 지출 중 하나라도 기본값이면 판단하지 않는다.
+
+        기본값(예: 소득 100만 원)으로 사용률을 만들면 근거 없는 '한도 초과'나 '여유'가
+        나온다. 앞단이 실제 값을 보내기 전까지는 판단 불가로 두고 사유를 알린다.
+        """
+        origins = self._resolved_profile.origins
+        for field, reason in _BUDGET_REQUIRED_FIELDS:
+            if origins.get(field) == Origin.DEFAULT:
+                return BudgetAssessment(status=BudgetStatus.UNAVAILABLE, reason=reason)
+        return assess_budget(
+            monthly_income=self._finance_profile["available_fixed_income"],
+            fixed_expense=self._finance_profile["available_fixed_expense"],
+            variable_spending_30d=self._finance_profile["monthly_spending_30d"],
+            price=price,
+            emergency_fund_balance=self._finance_profile["emergency_fund_balance"],
+        )
+
+    def _with_budget_reason(
+        self,
+        budget: BudgetAssessment,
+        scores: dict[str, float],
+        reasons: list[dict[str, Any]],
+    ) -> tuple[dict[str, float], list[dict[str, Any]]]:
+        """예산 사유를 요인 목록에 하나 더한다 (top_k 와 별개로 추가).
+
+        한도를 넘거나 빠듯하면 판단의 이유이므로 맨 앞에, 여유가 있으면 맨 뒤에 둔다.
+        문구는 점수 부호가 아니라 상태로 정한다.
+        """
+        from ai.xai.purchase_core.reasons import BUDGET_STATUS_REASON_TEXT
+
+        score = explanation_score(budget)
+        if score is None:
+            return scores, reasons
+        reason = self._reasoning_engine.analyze(
+            {"budget_zone_usage": score}, top_k=1, signed=True
+        )[0]
+        reason["reason_text"] = BUDGET_STATUS_REASON_TEXT[budget.status.value]
+        merged_scores = {**scores, "budget_zone_usage": score}
+        if budget.status is BudgetStatus.WITHIN:
+            return merged_scores, [*reasons, reason]
+        return merged_scores, [reason, *reasons]
+
+    def _signed_explanation(
+        self,
+        features: dict[str, Any],
+        *,
+        window_stats: dict[str, dict[str, float | int | None]] | None,
+        top_k: int,
+    ) -> tuple[dict[str, float], list[dict[str, Any]], dict[str, Any]]:
+        """부호 있는 설명 점수와 이유. 점수는 모두 '구매에 유리한 정도'다.
+
+        - 재무 요인: 학습된 재무 모델의 실제 SHAP (service 가 계산해 넘겨준다).
+        - 가격 요인: 30일 평균가 대비 위치, 가격 모델이 본 적정가와의 차이. 둘 다
+          0 을 기준으로 양수가 '싸다'(유리)가 되도록 중심을 맞춘 값이다.
+        두 묶음은 단위가 달라(SHAP 은 로짓, 가격은 -1~1) 한 줄로 순위를 매기지 않는다.
+        가격 요인에 최대 (top_k - 2)개 자리를 주고 나머지는 재무 요인이 채운다.
+        """
+        from ai.xai.purchase_core.reasons import SIGNED_NEUTRAL_BAND
+
+        finance_scores = dict(self._finance_explanation or {})
+
+        price_scores: dict[str, float] = {}
+        price_int = features.get("price_int")
+        avg_price = ((window_stats or {}).get("30d", {}) or {}).get("avg_price")
+        if (
+            isinstance(price_int, int)
+            and price_int > 0
+            and isinstance(avg_price, (int, float))
+            and float(avg_price) > 0
+        ):
+            ratio = float(price_int) / float(avg_price)
+            price_scores["avg_price_30d"] = max(min(1.0 - ratio, 1.0), -1.0)
+        gap_raw = self._price_model_signal.get("price_model_gap_score")
+        if isinstance(gap_raw, (int, float)):
+            price_scores["price_model_gap_score"] = max(min(float(gap_raw), 1.0), -1.0)
+        # 영향이 없는 가격 요인은 자리를 차지하지 않게 뺀다.
+        price_scores = {
+            name: value
+            for name, value in price_scores.items()
+            if abs(value) > SIGNED_NEUTRAL_BAND
+        }
+
+        if finance_scores:
+            price_slots = min(len(price_scores), max(0, top_k - 2))
+        else:
+            price_slots = min(len(price_scores), top_k)
+        finance_slots = min(len(finance_scores), top_k - price_slots)
+
+        reasons: list[dict[str, Any]] = []
+        if finance_slots > 0:
+            reasons += self._reasoning_engine.analyze(
+                finance_scores, top_k=finance_slots, signed=True
+            )
+        if price_slots > 0:
+            reasons += self._reasoning_engine.analyze(
+                price_scores, top_k=price_slots, signed=True
+            )
+
+        explanation_scores = {**finance_scores, **price_scores}
+        state_src = self._finance_explanation_state
+        state: dict[str, Any] = {
+            "enabled": bool(finance_scores) and bool(state_src.get("enabled", True)),
+            "backend": str(state_src.get("backend", "shap_tree" if finance_scores else "fallback")),
+        }
+        if "reason" in state_src:
+            state["reason"] = str(state_src["reason"])
+        if finance_scores:
+            state["feature_count"] = int(state_src.get("feature_count", len(finance_scores)))
+        elif "reason" not in state:
+            state["reason"] = "finance_explanation_unavailable"
+        return explanation_scores, reasons, state
+
+    def decide_scenario(
+        self,
+        *,
+        price_value: int | None,
+        overrides: Mapping[str, float],
+        window_stats: dict[str, dict[str, float | int | None]] | None,
+    ) -> Outcome:
+        """바꾼 조건에서 구매 판단이 어떻게 되는지 실제 파이프라인으로 다시 계산한다.
+
+        모델(가격/재무)을 다시 돌리고, 같은 점수 계산과 같은 규칙 엔진을 쓴다.
+        overrides 의 키: product_price, current_balance, emergency_fund_balance,
+        savebox_balance.
+        """
+        if self._scenario_signals is None:
+            raise RuntimeError("scenario_signals is not configured")
+        scenario_price = int(overrides.get("product_price", price_value or 0))
+        profile = dict(self._finance_profile)
+        for name in ("current_balance", "emergency_fund_balance", "savebox_balance"):
+            if name in overrides:
+                profile[name] = float(overrides[name])
+
+        price_signal, finance_signal = self._scenario_signals(scenario_price, profile)
+        scenario = copy.copy(self)  # 모델 신호와 프로필만 바꾼 얕은 복사본
+        scenario._finance_profile = profile
+        scenario._price_model_signal = price_signal or {}
+        scenario._finance_model_signal = finance_signal or {}
+        scores = scenario._build_feature_scores(
+            {"price_int": scenario_price, "missing_fields": []},
+            window_stats=window_stats,
+        )
+        decision = self._decision_engine.decide(scores)
+        risk = scores.get("finance_model_risk_score")
+        return Outcome(
+            decision=decision.final_decision,
+            finance_risk_score=float(risk) if isinstance(risk, (int, float)) else None,
+        )
+
+    def _model_counterfactuals(
+        self,
+        *,
+        current_decision: str,
+        price_value: int | None,
+        window_stats: dict[str, dict[str, float | int | None]] | None,
+    ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+        engine = ModelCounterfactualEngine(
+            lambda overrides: self.decide_scenario(
+                price_value=price_value, overrides=overrides, window_stats=window_stats
+            )
+        )
+        monthly_spending = self._monthly_spending_30d()
+        suggestions, state = engine.suggest(
+            current_decision=current_decision,
+            price=float(price_value or 0),
+            monthly_spending=monthly_spending,
+            current_values={
+                "current_balance": float(self._finance_profile["current_balance"]),
+                "emergency_fund_balance": float(self._finance_profile["emergency_fund_balance"]),
+                "savebox_balance": float(self._finance_profile["savebox_balance"]),
+            },
+        )
+        # 제안의 사실(금액, 판단 변화)은 그대로 두고 문장만 읽기 좋게 다듬는다.
+        polished = polish_counterfactuals(
+            suggestions,
+            current_decision=current_decision,
+            monthly_spending=monthly_spending,
+            days_until_card_due=int(self._finance_profile["days_until_card_due"]),
+            price=float(price_value or 0),
+        )
+        return polished, state
 
     def _normalize_counterfactual_messages(
         self, counterfactuals: list[dict[str, Any]]
@@ -493,15 +728,10 @@ class ExplainabilityAnalyzer:
             1.0 / (1.0 + (price_int / 100_000.0)) if price_int > 0 else 0.0
         )
 
-        monthly_spending_30d = self._monthly_spending_30d(window_stats)
-        current_balance = float(self._finance_profile.get("current_balance", 1_500_000))
-        emergency_fund_balance = float(
-            self._finance_profile.get("emergency_fund_balance", 600_000)
-        )
-        savebox_balance = float(
-            self._finance_profile.get("savebox_balance", emergency_fund_balance)
-        )
-        days_until_card_due = int(self._finance_profile.get("days_until_card_due", 14))
+        monthly_spending_30d = self._monthly_spending_30d()
+        emergency_fund_balance = float(self._finance_profile["emergency_fund_balance"])
+        savebox_balance = float(self._finance_profile["savebox_balance"])
+        days_until_card_due = int(self._finance_profile["days_until_card_due"])
 
         avg_price_30d = ((window_stats or {}).get("30d", {}) or {}).get("avg_price")
         relative_price_score = 0.0
@@ -519,33 +749,33 @@ class ExplainabilityAnalyzer:
         relative_price_score = (relative_price_score * 0.7) + (
             price_model_gap_score * 0.3
         )
-        finance_model_risk_raw = self._finance_model_signal.get(
-            "finance_model_risk_score", 0.0
-        )
-        finance_model_affordability_raw = self._finance_model_signal.get(
-            "finance_model_affordability_score",
-            0.0,
-        )
-        try:
-            finance_model_risk_score = float(finance_model_risk_raw)
-        except (TypeError, ValueError):
-            finance_model_risk_score = 0.0
-        try:
-            finance_model_affordability_score = float(finance_model_affordability_raw)
-        except (TypeError, ValueError):
-            finance_model_affordability_score = 0.0
-        finance_model_risk_score = max(min(finance_model_risk_score, 1.0), -1.0)
-        finance_model_affordability_score = max(
-            min(finance_model_affordability_score, 1.0),
-            -1.0,
-        )
+        # 재무 모델 신호가 '있을 때만' 점수표에 넣는다. 규칙 엔진은 이 키가 있는지로
+        # 분기한다(없으면 프로필 기반 휴리스틱). 예전에는 신호가 없어도 0.0 으로 채워서
+        # 모델이 죽으면 항상 '위험 없음'으로 판단했다.
+        model_scores: dict[str, float] = {}
+        for score_name in ("finance_model_risk_score", "finance_model_affordability_score"):
+            raw_value = self._finance_model_signal.get(score_name)
+            try:
+                numeric = float(raw_value)  # type: ignore[arg-type]
+            except (TypeError, ValueError):
+                continue
+            model_scores[score_name] = max(min(numeric, 1.0), -1.0)
+
+        # 예산 판단이 가능할 때만 점수표에 넣는다. 규칙 엔진은 이 키가 있는지로 분기한다.
+        budget = self._assess_budget(price_int)
+        budget_scores: dict[str, float] = {}
+        if budget.status is not BudgetStatus.UNAVAILABLE:
+            budget_scores = {
+                "budget_ratio_before": float(budget.ratio_before),  # type: ignore[arg-type]
+                "budget_ratio_after": float(budget.ratio_after),  # type: ignore[arg-type]
+            }
 
         return {
             "current_price": current_price_score,
             "avg_price_30d": relative_price_score,
             "price_model_gap_score": price_model_gap_score,
-            "finance_model_risk_score": finance_model_risk_score,
-            "finance_model_affordability_score": finance_model_affordability_score,
+            **model_scores,
+            **budget_scores,
             "product_price_vs_monthly_spending": (
                 (price_int / monthly_spending_30d) if monthly_spending_30d > 0 else 1.0
             ),
@@ -556,18 +786,14 @@ class ExplainabilityAnalyzer:
             "days_until_card_due": float(days_until_card_due) / 30.0,
         }
 
-    def _monthly_spending_30d(
-        self,
-        window_stats: dict[str, dict[str, float | int | None]] | None,
-    ) -> float:
-        if window_stats is None:
-            return 800_000.0
-        window_30d = window_stats.get("30d", {})
-        avg_price = window_30d.get("avg_price")
-        count = window_30d.get("count")
-        if isinstance(avg_price, (int, float)) and isinstance(count, int) and count > 0:
-            return max(float(avg_price) * min(count, 30), 1.0)
-        return 800_000.0
+    def _monthly_spending_30d(self) -> float:
+        """사용자의 최근 30일 지출. 입력 계약을 통과한 값을 그대로 쓴다.
+
+        예전에는 크롤링한 상품의 `평균가 x 건수`로 계산해서 사용자의 실제 소비와
+        무관했다. 이제 값의 출처(거래에서 계산 / 기본값)는 input_contract 리포트에
+        남는다.
+        """
+        return max(float(self._finance_profile["monthly_spending_30d"]), 1.0)
 
     def _build_error(self, *, exc: Exception, item_id: str) -> AnalysisError:
         if isinstance(exc, ValueError):

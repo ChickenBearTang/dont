@@ -20,81 +20,21 @@ from ai.finance_engine.allowlist import (  # noqa: E402
     training_feature_names,
 )
 from ai.finance_engine.artifacts import save_finance_model_artifact  # noqa: E402
-from ai.finance_engine.train_lgbm import train_finance_model_lgbm  # noqa: E402
-
-
-def _generate_mock_rows(*, row_count: int, seed: int) -> list[dict[str, Any]]:
-    import numpy as np
-
-    rng = np.random.default_rng(seed)
-    rows: list[dict[str, Any]] = []
-    for _ in range(max(row_count, 1)):
-        monthly_spending_30d_estimate = float(rng.uniform(700_000, 3_800_000))
-        current_balance = float(rng.uniform(100_000, 4_500_000))
-        emergency_fund_balance = float(rng.uniform(0, 4_000_000))
-        expected_card_payment_amount = float(rng.uniform(0, 1_500_000))
-        days_until_card_due = float(int(rng.integers(1, 31)))
-        savebox_balance = float(
-            max(
-                0.0,
-                emergency_fund_balance * float(rng.uniform(0.5, 1.6)),
-            )
-        )
-        available_fixed_expense = float(
-            monthly_spending_30d_estimate * float(rng.uniform(0.25, 0.8))
-        )
-        available_fixed_income = float(
-            monthly_spending_30d_estimate * float(rng.uniform(0.55, 1.6))
-        )
-        product_price = float(rng.uniform(20_000, 950_000))
-        product_price_vs_monthly_spending = (
-            product_price / max(monthly_spending_30d_estimate, 1.0)
-        )
-        projected_balance_after_purchase = savebox_balance - product_price
-        product_price_vs_emergency_fund = (
-            product_price / max(emergency_fund_balance, 1.0)
-        )
-
-        risk_score = 0.0
-        if product_price_vs_monthly_spending > 0.30:
-            risk_score += 1.0
-        if projected_balance_after_purchase < (monthly_spending_30d_estimate * 0.12):
-            risk_score += 1.0
-        if emergency_fund_balance < (monthly_spending_30d_estimate * 0.45):
-            risk_score += 1.0
-        if available_fixed_income < available_fixed_expense:
-            risk_score += 1.0
-        if (
-            days_until_card_due <= 7
-            and expected_card_payment_amount > (current_balance * 0.35)
-        ):
-            risk_score += 1.0
-
-        if risk_score >= 3.0:
-            finance_risk_bucket = "high"
-        elif risk_score >= 1.5:
-            finance_risk_bucket = "medium"
-        else:
-            finance_risk_bucket = "low"
-
-        rows.append(
-            {
-                "current_balance": current_balance,
-                "emergency_fund_balance": emergency_fund_balance,
-                "expected_card_payment_amount": expected_card_payment_amount,
-                "days_until_card_due": days_until_card_due,
-                "savebox_balance": savebox_balance,
-                "available_fixed_expense": available_fixed_expense,
-                "available_fixed_income": available_fixed_income,
-                "monthly_spending_30d_estimate": monthly_spending_30d_estimate,
-                "product_price": product_price,
-                "product_price_vs_monthly_spending": product_price_vs_monthly_spending,
-                "projected_balance_after_purchase": projected_balance_after_purchase,
-                "product_price_vs_emergency_fund": product_price_vs_emergency_fund,
-                TARGET_NAME: finance_risk_bucket,
-            }
-        )
-    return rows
+from ai.finance_engine.features import build_feature_frame  # noqa: E402
+from ai.finance_engine.models import (  # noqa: E402
+    DEFAULT_FAMILY,
+    FAMILIES,
+    FAMILY_LABELS,
+    predict_labels,
+    train_finance_model,
+)
+from ai.finance_engine.personas import (  # noqa: E402
+    DEFAULT_TRAIN_POPULATION,
+    PERSONA_PARAMS_VERSION,
+    TRAIN_POPULATIONS,
+    generate_training_rows,
+)
+from ai.finance_engine.synthetic import RULE_VERSION  # noqa: E402
 
 
 def _train_test_split(
@@ -120,8 +60,20 @@ def _train_test_split(
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Train finance_engine LGBM model")
+    parser = argparse.ArgumentParser(description="Train finance_engine model (LightGBM or CatBoost)")
     parser.add_argument("--output-dir", required=True, help="Directory to save model artifacts")
+    parser.add_argument(
+        "--family",
+        choices=FAMILIES,
+        default=DEFAULT_FAMILY,
+        help="Model family. Production default is lightgbm; catboost is the challenger.",
+    )
+    parser.add_argument(
+        "--population",
+        choices=TRAIN_POPULATIONS,
+        default=DEFAULT_TRAIN_POPULATION,
+        help="Synthetic training distribution (default: mixed = uniform + 20s/30s personas)",
+    )
     parser.add_argument("--rows", type=int, default=12000, help="Mock training row count")
     parser.add_argument("--seed", type=int, default=42, help="Random seed")
     parser.add_argument(
@@ -132,32 +84,40 @@ def main() -> None:
     )
     args = parser.parse_args()
 
-    all_rows = _generate_mock_rows(row_count=args.rows, seed=args.seed)
+    all_rows = generate_training_rows(args.population, row_count=args.rows, seed=args.seed)
     train_rows, test_rows = _train_test_split(
         all_rows,
         test_ratio=args.test_ratio,
         seed=args.seed,
     )
-    model = train_finance_model_lgbm(train_rows, target_name=TARGET_NAME)
+    model = train_finance_model(
+        train_rows, family=args.family, target_name=TARGET_NAME, seed=args.seed
+    )
 
     extra_metadata: dict[str, Any] = {
         "train_row_count": len(train_rows),
         "test_row_count": len(test_rows),
         "total_row_count": len(all_rows),
         "class_labels": list(CLASS_LABELS),
-        "generated_from": "mock_finance_rows_v1",
+        "generated_from": f"synthetic_{args.population}_v3",
+        "training_population": args.population,
+        "persona_params_version": PERSONA_PARAMS_VERSION,
+        # 이 라벨은 손으로 쓴 규칙이 붙인 것이다. accuracy_test 는 '정확도'가 아니라
+        # 규칙을 얼마나 흉내 냈는지를 뜻한다.
+        "label_source": "synthetic_rule",
+        "label_rule_version": RULE_VERSION,
     }
     if test_rows:
-        from sklearn.metrics import accuracy_score
-        import pandas as pd
+        from sklearn.metrics import accuracy_score, f1_score
 
-        x_test = pd.DataFrame(
-            [{name: row[name] for name in training_feature_names()} for row in test_rows],
-            columns=list(training_feature_names()),
-        )
+        x_test = build_feature_frame(test_rows)
         y_test = [str(row[TARGET_NAME]) for row in test_rows]
-        prediction = model.predict(x_test)
+        prediction = predict_labels(model, x_test)
         extra_metadata["accuracy_test"] = float(accuracy_score(y_test, prediction))
+        # high 가 적어 accuracy 는 부풀려진다. macro-F1 을 같이 남긴다.
+        extra_metadata["macro_f1_test"] = float(
+            f1_score(y_test, prediction, labels=list(CLASS_LABELS), average="macro", zero_division=0)
+        )
 
     artifact = save_finance_model_artifact(
         model=model,
@@ -165,7 +125,7 @@ def main() -> None:
         schema_version=SCHEMA_VERSION,
         feature_names=list(training_feature_names()),
         target_name=TARGET_NAME,
-        model_family="lightgbm_classifier",
+        model_family=FAMILY_LABELS[args.family],
         extra_metadata=extra_metadata,
     )
     print(
@@ -177,7 +137,9 @@ def main() -> None:
                 "feature_count": len(artifact.metadata["feature_names"]),
                 "train_row_count": artifact.metadata.get("train_row_count"),
                 "test_row_count": artifact.metadata.get("test_row_count"),
+                "model_family": artifact.metadata["model_family"],
                 "accuracy_test": artifact.metadata.get("accuracy_test"),
+                "macro_f1_test": artifact.metadata.get("macro_f1_test"),
                 "trained_at": datetime.now().isoformat(),
             },
             ensure_ascii=True,

@@ -1,22 +1,20 @@
 {
-  "schema_version": "finance-engine-mvp-v1",
+  "schema_version": "finance-engine-mvp-v3",
   "model_family": "lightgbm_classifier",
   "target_name": "finance_risk_bucket",
   "feature_names": [
     "current_balance",
     "emergency_fund_balance",
+    "savebox_balance",
     "expected_card_payment_amount",
     "days_until_card_due",
-    "savebox_balance",
-    "available_fixed_expense",
-    "available_fixed_income",
-    "monthly_spending_30d_estimate",
+    "monthly_spending_30d",
     "product_price",
     "product_price_vs_monthly_spending",
     "projected_balance_after_purchase",
     "product_price_vs_emergency_fund"
   ],
-  "trained_at": "2026-03-29T18:44:22.687528+00:00",
+  "trained_at": "2026-11-04T13:16:31.602292+00:00",
   "train_row_count": 9600,
   "test_row_count": 2400,
   "total_row_count": 12000,
@@ -25,6 +23,11 @@
     "medium",
     "high"
   ],
-  "generated_from": "mock_finance_rows_v1",
-  "accuracy_test": 0.9616666666666667
+  "generated_from": "synthetic_mixed_v3",
+  "training_population": "mixed",
+  "persona_params_version": "personas-assumed-v1",
+  "label_source": "synthetic_rule",
+  "label_rule_version": "finance-risk-rule-v2",
+  "accuracy_test": 0.9791666666666666,
+  "macro_f1_test": 0.9588519634309652
 }
