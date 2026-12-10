@@ -5,6 +5,8 @@
     python3 backend/demo-db/demo.py generate --out build       # 시드 .sql 두 개를 만든다
     python3 backend/demo-db/demo.py load --finance-dsn URL --crawl-dsn URL
     python3 backend/demo-db/demo.py unload --finance-dsn URL --crawl-dsn URL   # 데모 행만 지운다
+    python3 backend/demo-db/demo.py load --finance-dsn URL --population 1000    # 가상 사용자 1,000명도 함께 넣는다
+    python3 backend/demo-db/demo.py dataset --population 1000 --out rows.csv    # 재무 모델 데이터셋(결과 라벨)
 
 전부 가짜 데이터다. 운영 DB 에 넣지 않는다 — DSN 의 호스트가 로컬이 아니면 --force 없이는 거부한다.
 날짜는 --as-of(기본: 오늘) 기준 절대 날짜다. Spring 이 '최근 30일'·'이번 달'을 오늘로 계산하므로,
@@ -25,7 +27,7 @@ ROOT = Path(__file__).resolve().parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from demo_data import crawl, finance  # noqa: E402
+from demo_data import crawl, dataset, finance, population  # noqa: E402
 
 SCHEMA_DIR = ROOT / "schema"
 DEFAULT_SEED = 7
@@ -65,11 +67,27 @@ def require_safe(dsn: str, force: bool) -> None:
 
 # ------------------------------------------------------------------ 렌더링
 
-def render(as_of: date, seed: int) -> dict[str, str]:
-    return {
+def render(as_of: date, seed: int, population_size: int = 0) -> dict[str, str]:
+    files = {
         "finance_seed.sql": finance.seed_sql(as_of, seed),
         "crawl_seed.sql": crawl.seed_sql(as_of, seed),
     }
+    if population_size > 0:
+        files["population_seed.sql"] = population_sql(as_of, seed, population_size)
+    return files
+
+
+def simulate_population(as_of: date, seed: int, size: int) -> list[population.Simulated]:
+    return [population.simulate(user, as_of, seed) for user in population.sample_users(size, seed)]
+
+
+def population_sql(as_of: date, seed: int, size: int) -> str:
+    """finance_seed.sql 다음에 넣는다 (그쪽이 이전 데모 행을 지우고 DEMO 코호트를 만든다)."""
+    header = (
+        "-- 자동 생성 파일 (demo.py). 가상 사용자 시뮬레이션 — 전부 가짜 데이터다. 운영 DB 에 넣지 않는다.\n"
+        f"-- as_of={as_of.isoformat()} seed={seed} population={size}\n"
+    )
+    return header + "BEGIN;\n" + population.seed_sql(simulate_population(as_of, seed, size), as_of) + "COMMIT;\n"
 
 
 def psql(dsn: str, *, sql: str | None = None, file: Path | None = None) -> None:
@@ -88,9 +106,11 @@ def psql(dsn: str, *, sql: str | None = None, file: Path | None = None) -> None:
         raise SystemExit(f"psql 실패 (exit {result.returncode}):\n{result.stderr.strip()}")
 
 
-def apply_finance(dsn: str, as_of: date, seed: int) -> None:
+def apply_finance(dsn: str, as_of: date, seed: int, population_size: int = 0) -> None:
     psql(dsn, file=SCHEMA_DIR / "finance_schema.sql")
     psql(dsn, sql=finance.seed_sql(as_of, seed))
+    if population_size > 0:
+        psql(dsn, sql=population_sql(as_of, seed, population_size))
 
 
 def apply_crawl(dsn: str, as_of: date, seed: int) -> None:
@@ -133,7 +153,7 @@ def cmd_summary(args: argparse.Namespace) -> None:
 def cmd_generate(args: argparse.Namespace) -> None:
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
-    for name, text in render(args.as_of, args.seed).items():
+    for name, text in render(args.as_of, args.seed, args.population).items():
         (out / name).write_text(text, encoding="utf-8")
         print(f"{out / name}  ({len(text.encode('utf-8')):,} bytes)")
 
@@ -145,11 +165,24 @@ def cmd_load(args: argparse.Namespace) -> None:
         if dsn:
             require_safe(dsn, args.force)
     if args.finance_dsn:
-        apply_finance(args.finance_dsn, args.as_of, args.seed)
-        print(f"finance: 적재 완료 (as_of={args.as_of.isoformat()}, 사용자 {len(finance.PROFILES)}명)")
+        apply_finance(args.finance_dsn, args.as_of, args.seed, args.population)
+        print(f"finance: 적재 완료 (as_of={args.as_of.isoformat()}, 사용자 {len(finance.PROFILES)}명"
+              f" + 가상 사용자 {args.population}명)")
     if args.crawl_dsn:
         apply_crawl(args.crawl_dsn, args.as_of, args.seed)
         print(f"crawl: 적재 완료 (as_of={args.as_of.isoformat()}, 제품 {len(crawl.PRODUCTS)}개)")
+
+
+def cmd_dataset(args: argparse.Namespace) -> None:
+    sims = simulate_population(args.as_of, args.seed, args.population)
+    rows = list(dataset.build_rows(sims, per_user=args.per_user, seed=args.seed))
+    out = Path(args.out)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(dataset.to_csv(rows), encoding="utf-8")
+    counts = {label: sum(1 for r in rows if r["finance_risk_bucket"] == label) for label in ("low", "medium", "high")}
+    print(f"{out}  ({len(rows):,}행, 가상 사용자 {len(sims):,}명, as_of={args.as_of.isoformat()}, seed={args.seed})")
+    print("  라벨: " + ", ".join(f"{k} {v:,} ({v / len(rows):.0%})" for k, v in counts.items()))
+    print(f"  label_source={dataset.LABEL_SOURCE} — 시뮬레이션 결과라 실제 라벨이 아니다 (선택 관문에 세지 않는다)")
 
 
 def cmd_unload(args: argparse.Namespace) -> None:
@@ -193,12 +226,21 @@ def build_parser() -> argparse.ArgumentParser:
     generate = sub.add_parser("generate", help="시드 .sql 생성")
     common(generate, dsn=False)
     generate.add_argument("--out", default=str(ROOT / "build"))
+    generate.add_argument("--population", type=int, default=0, help="가상 사용자 수 (0 이면 손으로 정한 12명만)")
     generate.set_defaults(func=cmd_generate)
 
     load = sub.add_parser("load", help="스키마 + 시드 적재 (이전 데모 행은 먼저 지움)")
     common(load, dsn=False)
     common(load, dsn=True)
+    load.add_argument("--population", type=int, default=0, help="가상 사용자 수 (0 이면 손으로 정한 12명만)")
     load.set_defaults(func=cmd_load)
+
+    data = sub.add_parser("dataset", help="가상 사용자 시뮬레이션으로 재무 모델 데이터셋(CSV)을 만든다")
+    common(data, dsn=False)
+    data.add_argument("--population", type=int, default=1000)
+    data.add_argument("--per-user", type=int, default=30, help="사용자마다 뽑는 결정 시점 수 (기준일 포함)")
+    data.add_argument("--out", default=str(ROOT / "build" / "finance_population_rows.csv"))
+    data.set_defaults(func=cmd_dataset)
 
     unload = sub.add_parser("unload", help="데모 행만 삭제")
     common(unload, dsn=True)
