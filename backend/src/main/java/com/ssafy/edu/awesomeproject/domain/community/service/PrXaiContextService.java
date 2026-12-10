@@ -16,12 +16,15 @@ import com.ssafy.edu.awesomeproject.domain.fin.account.repository.SavingsSetting
 import com.ssafy.edu.awesomeproject.domain.fin.card.entity.CardTransaction;
 import com.ssafy.edu.awesomeproject.domain.fin.card.repository.CardTransactionRepository;
 import com.ssafy.edu.awesomeproject.domain.fin.profile.dto.response.FinanceProfileResponse;
+import com.ssafy.edu.awesomeproject.domain.fin.profile.service.FinanceBudgetBasisService;
 import com.ssafy.edu.awesomeproject.domain.fin.profile.service.FinanceProfileService;
+import com.ssafy.edu.awesomeproject.domain.fin.profile.service.MonthlyBudgetBasisEstimator;
 import java.math.BigDecimal;
 import java.time.LocalDate;
 import java.time.ZoneOffset;
 import java.time.format.DateTimeFormatter;
 import java.util.List;
+import java.util.Optional;
 import java.util.UUID;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
@@ -30,10 +33,13 @@ import org.springframework.transaction.annotation.Transactional;
 public class PrXaiContextService {
 
     private static final DateTimeFormatter BASIC_DATE = DateTimeFormatter.BASIC_ISO_DATE;
+    /** AI 서버가 '최근 30일 지출'로 세는 창의 길이 (오늘 포함). xai/spending.py 의 WINDOW_DAYS 와 같아야 한다. */
+    private static final int SPENDING_WINDOW_DAYS = 30;
 
     private final PrPostRepository prPostRepository;
     private final UserRepository userRepository;
     private final FinanceProfileService financeProfileService;
+    private final FinanceBudgetBasisService financeBudgetBasisService;
     private final CardTransactionRepository cardTransactionRepository;
     private final AccountRepository accountRepository;
     private final SavingsSettingRepository savingsSettingRepository;
@@ -42,12 +48,14 @@ public class PrXaiContextService {
             PrPostRepository prPostRepository,
             UserRepository userRepository,
             FinanceProfileService financeProfileService,
+            FinanceBudgetBasisService financeBudgetBasisService,
             CardTransactionRepository cardTransactionRepository,
             AccountRepository accountRepository,
             SavingsSettingRepository savingsSettingRepository) {
         this.prPostRepository = prPostRepository;
         this.userRepository = userRepository;
         this.financeProfileService = financeProfileService;
+        this.financeBudgetBasisService = financeBudgetBasisService;
         this.cardTransactionRepository = cardTransactionRepository;
         this.accountRepository = accountRepository;
         this.savingsSettingRepository = savingsSettingRepository;
@@ -78,6 +86,12 @@ public class PrXaiContextService {
         double saveboxBalanceValue = resolveSaveboxBalance(purchaseRequesterId, financeProfile);
         List<PrXaiRecentTransactionDto> recentTransactions =
                 buildRecentTransactions(purchaseRequesterId);
+        Optional<MonthlyBudgetBasisEstimator.Basis> budgetBasis =
+                financeBudgetBasisService.estimate(purchaseRequesterId);
+        LocalDate spendingEnd = LocalDate.now(ZoneOffset.UTC);
+        Long spending30d =
+                cardTransactionRepository.sumPositiveAmountByUserIdAndDateRange(
+                        purchaseRequesterId, spendingEnd.minusDays(SPENDING_WINDOW_DAYS - 1L), spendingEnd);
 
         return new PrXaiEvaluationRequestDto(
                 UUID.randomUUID().toString(),
@@ -132,8 +146,63 @@ public class PrXaiContextService {
                                 "finance-profile:%d:%s".formatted(purchaseRequesterId, todaySnapshot),
                                 false,
                                 false,
-                                null)),
+                                null),
+                        budgetBasis
+                                .map(
+                                        basis ->
+                                                estimated(
+                                                        basis.monthlyIncome(),
+                                                        "income",
+                                                        purchaseRequesterId,
+                                                        todaySnapshot))
+                                .orElse(null),
+                        budgetBasis
+                                .map(
+                                        basis ->
+                                                estimated(
+                                                        basis.monthlyFixedExpense(),
+                                                        "fixed-expense",
+                                                        purchaseRequesterId,
+                                                        todaySnapshot))
+                                .orElse(null),
+                        spending30d == null || spending30d <= 0L
+                                ? null
+                                : new PrXaiProvenanceValueDto(
+                                        spending30d,
+                                        "spring.card_transactions",
+                                        "card-spending-30d:%d:%s"
+                                                .formatted(purchaseRequesterId, todaySnapshot),
+                                        false,
+                                        false,
+                                        null)),
                 recentTransactions);
+    }
+
+    /**
+     * 이 PR 을 올린 사람인지. XAI 평가는 작성자의 재무로 계산하므로 작성자가 아닌 사용자에게는 금액을 가린다
+     * (PrXaiEvaluationRedactor). 글을 찾지 못하거나 확인할 수 없으면 작성자가 아닌 것으로 본다 (기본이 숨김).
+     */
+    @Transactional(readOnly = true)
+    public boolean isPurchaseRequester(Long postId, Long userId) {
+        if (postId == null || userId == null) {
+            return false;
+        }
+        return prPostRepository
+                .findByPost_Id(postId)
+                .map(prPost -> prPost.getPost().isAuthor(userId))
+                .orElse(false);
+    }
+
+    /** 계좌 거래에서 추정한 값. 입력 계약에서 isEstimated 로 읽혀 경고(FINANCE_FIELD_ESTIMATED)가 붙는다. */
+    private static PrXaiProvenanceValueDto estimated(
+            long value, String kind, Long userId, String snapshotDate) {
+        return new PrXaiProvenanceValueDto(
+                value,
+                "spring.account_transactions",
+                "%s:%d:%s".formatted(kind, userId, snapshotDate),
+                false,
+                true,
+                MonthlyBudgetBasisEstimator.METHOD);
     }
 
     private double resolveSaveboxBalance(Long purchaseRequesterId, FinanceProfileResponse financeProfile) {

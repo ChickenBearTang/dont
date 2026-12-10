@@ -27,8 +27,10 @@ services:
       POSTGRES_DB: ${AI_POSTGRES_DB:-ai_crawl}
       POSTGRES_USER: ${AI_POSTGRES_USER:-ai_user}
       POSTGRES_PASSWORD: ${AI_POSTGRES_PASSWORD:-ai_password}
+    # 컨테이너끼리는 서비스 이름(ai-postgres:5432)으로 붙는다. 호스트에는 로컬에서만 연다 (원격에서 붙으려면 SSH 터널).
+    # 기본 비밀번호(ai_password)로 바깥에 열려 있으면 가격 학습·가용성 판정에 쓰는 수집 데이터를 누구나 고칠 수 있다.
     ports:
-      - "${AI_POSTGRES_PORT:-55432}:5432"
+      - "127.0.0.1:${AI_POSTGRES_PORT:-55432}:5432"
     volumes:
       - ai-postgres-data:/var/lib/postgresql/data
     healthcheck:
@@ -61,13 +63,19 @@ services:
       AI_POSTGRES_DB: ${AI_POSTGRES_DB:-ai_crawl}
       AI_POSTGRES_USER: ${AI_POSTGRES_USER:-ai_user}
       AI_POSTGRES_PASSWORD: ${AI_POSTGRES_PASSWORD:-ai_password}
+      # 사용자 반응·감사 로그·입력 스냅샷은 컨테이너를 다시 만들어도 남아야 한다. 이미지 안의 모델 파일(data/artifacts)을
+      # 가리지 않도록 data 전체가 아니라 이 디렉터리만 볼륨으로 둔다.
+      AI_RUNTIME_DIR: /var/lib/dont-ai
       PYTHONUNBUFFERED: "1"
     command: ["python", "-m", "uvicorn", "main:app", "--host", "0.0.0.0", "--port", "18000"]
     depends_on:
       ai-postgres:
         condition: service_healthy
-    ports:
-      - "${AI_PYTHON_PORT:-18000}:18000"
+    # 인증이 없는 내부 서비스다. 호스트에 게시하지 않고 app-net 안(backend)에서만 부른다.
+    expose:
+      - "18000"
+    volumes:
+      - ai-runtime-data:/var/lib/dont-ai
     healthcheck:
       test:
         [
@@ -180,8 +188,15 @@ services:
     restart: unless-stopped
     depends_on:
       - loki
+    environment:
+      # 새로 만드는 grafana-data 볼륨에만 적용된다. 이미 만들어진 볼륨의 비밀번호는 바뀌지 않으니
+      # `docker compose exec grafana grafana cli admin reset-admin-password '<새 비밀번호>'` 로 바꾼다.
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:?.env 에 GRAFANA_ADMIN_PASSWORD (Grafana 관리자 비밀번호) 를 넣어 주세요}
+      GF_USERS_ALLOW_SIGN_UP: "false"
+      GF_AUTH_ANONYMOUS_ENABLED: "false"
+    # 로그에는 요청·오류 내용이 들어 있다. 호스트 밖으로는 열지 않는다 (SSH 터널로 접속).
     ports:
-      - "3000:3000"
+      - "127.0.0.1:3000:3000"
     volumes:
       - ./infra/observability/grafana/provisioning:/etc/grafana/provisioning:ro
       - grafana-data:/var/lib/grafana
@@ -196,9 +211,12 @@ services:
     restart: unless-stopped
     profiles: ["ci"]
     user: root
+    # docker.sock 을 쓰는 root 컨테이너라 뚫리면 호스트가 넘어간다. 웹 UI 는 기본이 로컬 전용이다.
+    # GitLab/GitHub 웹훅으로 빌드를 시작하려면 .env 에 JENKINS_BIND=0.0.0.0 을 두고 방화벽/보안그룹으로 출처를 제한한다.
+    # 50000 은 원격 에이전트용인데 이 파이프라인은 컨트롤러에서 직접 돌아서(agent any) 로컬 전용이다.
     ports:
-      - "8081:8080"
-      - "50000:50000"
+      - "${JENKINS_BIND:-127.0.0.1}:8081:8080"
+      - "127.0.0.1:50000:50000"
     volumes:
       - jenkins_home:/var/jenkins_home
       - /var/run/docker.sock:/var/run/docker.sock
@@ -213,6 +231,7 @@ networks:
 volumes:
   redis-data:
   ai-postgres-data:
+  ai-runtime-data:
   jenkins_home:
   loki-data:
   grafana-data:

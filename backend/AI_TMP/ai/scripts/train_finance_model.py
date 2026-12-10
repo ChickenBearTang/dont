@@ -34,6 +34,11 @@ from ai.finance_engine.personas import (  # noqa: E402
     TRAIN_POPULATIONS,
     generate_training_rows,
 )
+from ai.finance_engine.population_rows import (  # noqa: E402
+    LABEL_SOURCE as POPULATION_LABEL_SOURCE,
+    load_population_rows,
+    split_by_user,
+)
 from ai.finance_engine.synthetic import RULE_VERSION  # noqa: E402
 
 
@@ -82,14 +87,23 @@ def main() -> None:
         default=0.2,
         help="Test split ratio between 0 and 0.5",
     )
+    parser.add_argument(
+        "--rows-csv",
+        help="가상 사용자 시뮬레이션 데이터셋(demo-db `demo.py dataset`)으로 학습한다. 라벨은 손 규칙이 아니라 "
+        "'구매 후 돈이 모자랐나' 시뮬레이션 결과이고, 학습/평가는 사용자 단위로 나눈다. 주면 --population/--rows 는 무시한다.",
+    )
     args = parser.parse_args()
 
-    all_rows = generate_training_rows(args.population, row_count=args.rows, seed=args.seed)
-    train_rows, test_rows = _train_test_split(
-        all_rows,
-        test_ratio=args.test_ratio,
-        seed=args.seed,
-    )
+    if args.rows_csv:
+        all_rows = load_population_rows(args.rows_csv)
+        train_rows, test_rows = split_by_user(all_rows, test_ratio=args.test_ratio, seed=args.seed)
+    else:
+        all_rows = generate_training_rows(args.population, row_count=args.rows, seed=args.seed)
+        train_rows, test_rows = _train_test_split(
+            all_rows,
+            test_ratio=args.test_ratio,
+            seed=args.seed,
+        )
     model = train_finance_model(
         train_rows, family=args.family, target_name=TARGET_NAME, seed=args.seed
     )
@@ -107,6 +121,19 @@ def main() -> None:
         "label_source": "synthetic_rule",
         "label_rule_version": RULE_VERSION,
     }
+    if args.rows_csv:
+        # 가짜 사람의 시뮬레이션 결과 라벨. 실제 라벨이 아니므로 선택 관문(실제 라벨 10만 건)에 세지 않는다.
+        extra_metadata.update(
+            {
+                "generated_from": "population_simulation_csv",
+                "training_population": "population_simulation",
+                "label_source": POPULATION_LABEL_SOURCE,
+                "label_rule_version": None,
+                "source_csv": Path(args.rows_csv).name,
+                "split": "by_user",
+                "user_count": len({row["user_key"] for row in all_rows}),
+            }
+        )
     if test_rows:
         from sklearn.metrics import accuracy_score, f1_score
 

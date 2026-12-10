@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 from datetime import date, datetime, timezone
+import math
 import os
 from pathlib import Path
+import threading
 from typing import Any
 from urllib.parse import urlparse
 
@@ -134,11 +136,34 @@ def _resolve_finance(
         )
 
     spending = _estimate_request_spending(request, as_of=as_of)
-    if spending.amount is not None:
-        raw["monthly_spending_30d"] = RawField(
-            value=spending.amount, is_estimated=spending.truncated
+    upstream = raw.get("monthly_spending_30d")
+    if upstream is not None and _usable_spending_total(upstream):
+        # Spring 이 DB 에서 최근 30일 합계를 직접 보냈다. 거래 목록은 최대 50건이라 많이 쓰는 사용자는 잘려서
+        # 하한값이 되는데, 합계는 잘리지 않는다. 그래서 거래 목록으로 다시 계산하지 않고 그대로 쓴다.
+        spending = SpendingEstimate(
+            amount=float(upstream.value),
+            transaction_count=spending.transaction_count,
+            truncated=False,
+            invalid_rows=spending.invalid_rows,
         )
+    else:
+        # 보내지 않았거나 쓸 수 없는 값(0 이하, 숫자 아님)이면 거래 목록에서 계산한다 (없으면 모른다고 답한다).
+        raw["monthly_spending_30d"] = None
+        if spending.amount is not None:
+            raw["monthly_spending_30d"] = RawField(
+                value=spending.amount, is_estimated=spending.truncated
+            )
     return resolve_finance_profile(raw, strict=True), spending
+
+
+def _usable_spending_total(field: RawField) -> bool:
+    """업스트림이 보낸 월 지출 합계를 그대로 믿어도 되는가. 기본값 표시가 없고 0 보다 큰 숫자여야 한다."""
+    if field.is_default:
+        return False
+    value = field.value
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    return math.isfinite(float(value)) and float(value) > 0
 
 
 def _resolve_request_finance_profile(
@@ -251,6 +276,34 @@ def _budget_metrics(budget: dict[str, Any] | None) -> list[EvaluationMetric]:
     ]
 
 
+_CRAWL_STORES: dict[str, PostgresCrawlStore] = {}
+_CRAWL_STORES_LOCK = threading.Lock()
+
+
+def _crawl_store(dsn: str) -> PostgresCrawlStore:
+    """DSN 마다 스토어를 프로세스당 한 번만 만든다.
+
+    PostgresCrawlStore 는 만들 때마다 스키마 점검(CREATE/ALTER/INDEX + 보정 UPDATE)을 한다. 요청마다 새로
+    만들면 동시 요청이 서로 교착해서 가격 이력 조회가 조용히 실패(NO_PRICE_HISTORY)하고, 같은 입력의
+    판단이 흔들린다. 만들다 실패하면 캐시하지 않고 예외를 그대로 올린다 (다음 요청이 다시 시도한다).
+    """
+    store = _CRAWL_STORES.get(dsn)
+    if store is not None:
+        return store
+    with _CRAWL_STORES_LOCK:
+        store = _CRAWL_STORES.get(dsn)
+        if store is None:
+            store = PostgresCrawlStore(dsn)
+            _CRAWL_STORES[dsn] = store
+        return store
+
+
+def _reset_crawl_stores() -> None:
+    """테스트용: 캐시한 스토어를 비운다."""
+    with _CRAWL_STORES_LOCK:
+        _CRAWL_STORES.clear()
+
+
 def _read_window_stats(
     price_value: int | None,
     item_name: str | None,
@@ -271,7 +324,7 @@ def _read_window_stats(
 
     if dsn:
         try:
-            store = PostgresCrawlStore(dsn)
+            store = _crawl_store(dsn)
             if item_family is None:
                 warnings.append("ITEM_FAMILY_UNCLASSIFIED")
                 return store.read_window_stats(), warnings
